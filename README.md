@@ -69,7 +69,8 @@ void loop() {
 | `OnEnd(callback)`             | Définit une fonction à appeler à la fin de la Tempo. |
 | `IsStart()`                   | Renvoie `true` si la tempo est en cours. |
 | `IsEnd()`                     | Renvoie `true` si la tempo est en terminé. |
-| `GetTime()`                   | Renvoie le temps restant en Millis ou Micro selon l'unité utilisé. |
+| `GetTime()`                   | Renvoie le temps restant en Millis ou Micro selon l'unité utilisé (saturé à ~49,7 jours). |
+| `GetTimeSec()`                | Renvoie le temps restant en secondes (arrondi supérieur), adapté aux tempos longues. |
 | `Stop()`                      | Arrête la tempo manuellement. |
 
 ---
@@ -105,6 +106,14 @@ Tempo::HEURE
 ---
 
 ## 📜 Changelog
+
+### v1.8.0
+Corrections :
+- **`IsEnd()` ne renvoyait jamais `true` pour une tempo en `autoRestart`** : la tempo était relancée (état « en cours ») dans le même appel que sa fin, avant que `IsEnd()` ne teste l'état. `IsEnd()` renvoie désormais `true` une fois par cycle écoulé (la tempo est déjà relancée à ce moment-là). Le callback `OnEnd()` n'était pas concerné.
+- Les durées longues ne débordent plus. Avant, une durée était convertie en millisecondes dans un `unsigned long`, ce qui limitait toute tempo à ~49,7 jours (ex : `Start(4380, Tempo::HEURE)` expirait au bout de ~33 jours). Les tempos `SECONDE`, `MINUTE` et `HEURE` sont désormais décomptées en secondes entières cumulées (millisecondes entamées conservées, sans dérive) : jusqu'à ~136 ans. Seule condition : appeler `Update()` / `IsEnd()` / `GetTime()` au moins une fois tous les ~49,7 jours.
+
+Ajout :
+- `GetTimeSec()` : temps restant en secondes, pour les tempos dont le reste en millisecondes dépasse la capacité d'un `unsigned long` (`GetTime()` sature alors à `0xFFFFFFFF`).
 
 ### v1.7.0
 Refonte interne de la classe `Tempo` : l'état (actif / en pause / terminé) est désormais représenté par une machine à états explicite au lieu de plusieurs champs booléens combinés, ce qui corrige plusieurs bugs latents. **Aucun changement de l'API publique** — le comportement observable reste identique, hormis les corrections ci-dessous.
