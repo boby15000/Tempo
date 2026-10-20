@@ -3,7 +3,7 @@
  * @author Nicolas Fourgheon
  * @page https://github.com/boby15000/Tempo
  * @brief Tempo est une bibliothèque qui vise à fournir une fonctionnalité de délai non bloquante.
- * @version v1.7.0
+ * @version v1.8.0
  * @date 2023-05-24
  */
 
@@ -100,7 +100,8 @@ class Tempo
 
         /**
          * @brief Vérifie si la tempo est terminée (et met à jour son état).
-         * @return true si la tempo est terminée.
+         * @return true si la tempo est terminée. Avec autoRestart, renvoie true une seule fois
+         *         par cycle écoulé (la tempo est déjà relancée au moment où IsEnd() répond).
          */
         bool IsEnd();
 
@@ -111,6 +112,14 @@ class Tempo
          *         (jamais dans l’unité d’origine SECONDE/MINUTE/HEURE).
          */
         unsigned long GetTime();
+
+        /**
+         * @brief Retourne le temps restant avant la fin de la tempo, en secondes (arrondi à la seconde supérieure).
+         *        À privilégier pour les tempos longues (MINUTE/HEURE) dont le reste en millisecondes
+         *        peut dépasser la capacité d'un unsigned long (~49,7 jours).
+         * @return Temps restant en secondes.
+         */
+        unsigned long GetTimeSec();
 
     private:
         Callback onEndCallback = nullptr; ///< Fonction callback appelée à la fin de la tempo.
@@ -139,14 +148,32 @@ class Tempo
         unsigned long Now() const;
 
         /**
+         * @brief Indique si la tempo est décomptée en secondes (unités SECONDE, MINUTE, HEURE),
+         *        ce qui permet des durées supérieures à ~49,7 jours.
+         */
+        bool IsLong() const;
+
+        /**
+         * @brief Tempo longue : transfère les secondes entières écoulées depuis `depart` vers `elapsedSec`.
+         */
+        void Accumulate();
+
+        /**
+         * @brief Tempo longue : temps restant en millisecondes, saturé à la valeur max d'un unsigned long.
+         */
+        unsigned long RemainingMillisLong() const;
+
+        /**
          * @brief Structure interne contenant les données de la tempo.
          */
         struct TempoData {
             State state = State::IDLE;         ///< État courant de la tempo.
-            unsigned long duration = 0;        ///< Durée configurée (unité interne), immuable hors reconfiguration.
+            unsigned long duration = 0;        ///< Durée configurée : micros/millis, ou secondes pour une tempo longue (IsLong()).
             BaseTemps unite = MICRO;           ///< Unité de temps utilisée.
-            unsigned long depart = 0;          ///< Timestamp de départ, valide si state == RUNNING.
-            unsigned long remainingAtPause = 0;///< Temps restant figé, valide si state == PAUSED.
+            unsigned long depart = 0;          ///< Timestamp de départ (tempo longue : timestamp de la dernière seconde comptée), valide si state == RUNNING.
+            unsigned long remainingAtPause = 0;///< Temps restant figé (tempo longue : millisecondes entamées de la seconde en cours), valide si state == PAUSED.
+            unsigned long elapsedSec = 0;      ///< Tempo longue : secondes entières déjà écoulées.
+            bool endPending = false;           ///< autoRestart : une fin de cycle a eu lieu et n'a pas encore été lue par IsEnd().
             bool autoRestart = false;          ///< Si vrai, redémarre automatiquement.
         };
 

@@ -3,7 +3,7 @@
  * @author Nicolas Fourgheon
  * @page https://github.com/boby15000/Tempo
  * @brief Tempo est une bibliothèque qui vise à fournir une fonctionnalité de délai non bloquante.
- * @version v1.7.0
+ * @version v1.8.0
  * @date 2023-05-24
  */
 
@@ -22,10 +22,12 @@ Tempo::Tempo() {}
  * @param autoRestart Si vrai, la tempo redémarre automatiquement après la fin.
  */
 void Tempo::Init(unsigned long value, BaseTemps unite, bool autoRestart) {
-    tempo.duration = this->ConversionUnite(unite, value);
     tempo.unite = unite;
+    tempo.duration = this->ConversionUnite(unite, value);
     tempo.autoRestart = autoRestart;
     tempo.state = State::IDLE;
+    tempo.elapsedSec = 0;
+    tempo.endPending = false;
 }
 
 /**
@@ -44,7 +46,14 @@ void Tempo::Start(unsigned long value, BaseTemps unite, bool autoRestart) {
         resuming = false;
     }
 
-    tempo.depart = resuming ? (this->Now() - (tempo.duration - tempo.remainingAtPause)) : this->Now();
+    if (!resuming) {
+        this->ReStart();
+        return;
+    }
+
+    // Reprise après Pause()
+    if (this->IsLong()) tempo.depart = this->Now() - tempo.remainingAtPause; // remainingAtPause = ms entamées de la seconde en cours
+    else                tempo.depart = this->Now() - (tempo.duration - tempo.remainingAtPause);
     tempo.state = State::RUNNING;
 }
 
@@ -53,6 +62,8 @@ void Tempo::Start(unsigned long value, BaseTemps unite, bool autoRestart) {
  */
 void Tempo::ReStart() {
     tempo.depart = this->Now();
+    tempo.elapsedSec = 0;
+    tempo.endPending = false;
     tempo.state = State::RUNNING;
 }
 
@@ -61,8 +72,14 @@ void Tempo::ReStart() {
  */
 void Tempo::Pause() {
     if (tempo.state != State::RUNNING) return;
-    unsigned long elapsed = this->Now() - tempo.depart;
-    tempo.remainingAtPause = (elapsed >= tempo.duration) ? 0 : (tempo.duration - elapsed);
+
+    if (this->IsLong()) {
+        this->Accumulate();
+        tempo.remainingAtPause = this->Now() - tempo.depart; // < 1000 ms après Accumulate()
+    } else {
+        unsigned long elapsed = this->Now() - tempo.depart;
+        tempo.remainingAtPause = (elapsed >= tempo.duration) ? 0 : (tempo.duration - elapsed);
+    }
     tempo.state = State::PAUSED;
 }
 
@@ -73,6 +90,8 @@ void Tempo::Stop() {
     tempo.state = State::IDLE;
     tempo.depart = 0;
     tempo.remainingAtPause = 0;
+    tempo.elapsedSec = 0;
+    tempo.endPending = false;
 }
 
 /**
@@ -84,17 +103,27 @@ void Tempo::OnEnd(Callback cb) {
 }
 
 /**
- * @brief Met à jour l'état de la tempo. Doit être appelée régulièrement dans loop().
+ * @brief Met à jour l'état de la tempo. Doit être appelée régulièrement dans loop()
+ *        (au moins une fois tous les ~49,7 jours pour une tempo longue).
  */
 void Tempo::Update() {
     if (tempo.state != State::RUNNING) return;
 
-    unsigned long elapsed = this->Now() - tempo.depart;
-    if (elapsed < tempo.duration) return;
+    if (this->IsLong()) {
+        this->Accumulate();
+        if (tempo.elapsedSec < tempo.duration) return;
+    } else {
+        unsigned long elapsed = this->Now() - tempo.depart;
+        if (elapsed < tempo.duration) return;
+    }
 
     tempo.state = State::EXPIRED;
     if (onEndCallback != nullptr) onEndCallback();
-    if (tempo.autoRestart) this->ReStart();
+    if (tempo.autoRestart) {
+        // La tempo repart aussitôt (état RUNNING) : on mémorise la fin de cycle pour que IsEnd() la voie
+        this->ReStart();
+        tempo.endPending = true;
+    }
 }
 
 /**
@@ -119,15 +148,22 @@ bool Tempo::IsPause() const {
  */
 bool Tempo::IsEnd() {
     this->Update();
+    if (tempo.endPending) {
+        tempo.endPending = false; // fin de cycle consommée : true une seule fois par cycle
+        return true;
+    }
     return tempo.state == State::EXPIRED;
 }
 
 /**
  * @brief Retourne le temps restant avant la fin de la tempo.
- * @return Temps restant (millisecondes ou microsecondes selon l’unité).
+ * @return Temps restant (millisecondes ou microsecondes selon l’unité), saturé à la valeur max
+ *         d'un unsigned long (~49,7 jours) pour une tempo longue -- utiliser GetTimeSec() dans ce cas.
  */
 unsigned long Tempo::GetTime() {
     this->Update();
+    if (this->IsLong()) return this->RemainingMillisLong();
+
     switch (tempo.state) {
         case State::RUNNING: {
             unsigned long elapsed = this->Now() - tempo.depart;
@@ -140,17 +176,36 @@ unsigned long Tempo::GetTime() {
 }
 
 /**
- * @brief Convertit la durée selon l’unité en millisecondes ou microsecondes.
+ * @brief Retourne le temps restant avant la fin de la tempo, en secondes (arrondi à la seconde supérieure).
+ * @return Temps restant en secondes.
+ */
+unsigned long Tempo::GetTimeSec() {
+    this->Update();
+    if (!this->IsLong()) {
+        unsigned long reste = this->GetTime();
+        unsigned long parSeconde = (tempo.unite == MICRO) ? 1000000UL : 1000UL;
+        return reste / parSeconde + ((reste % parSeconde) ? 1 : 0);
+    }
+
+    switch (tempo.state) {
+        case State::EXPIRED: return 0;
+        case State::IDLE:    return tempo.duration;
+        default:             return (tempo.elapsedSec >= tempo.duration) ? 0 : (tempo.duration - tempo.elapsedSec);
+    }
+}
+
+/**
+ * @brief Convertit la durée selon l’unité en microsecondes, millisecondes, ou secondes (tempo longue).
  * @param unite Unité de base.
  * @param seuil Valeur à convertir.
  * @return Valeur convertie.
  */
 unsigned long Tempo::ConversionUnite(BaseTemps unite, unsigned long seuil) const {
     switch (unite) {
-        case SECONDE: return (seuil * 1000);
-        case MINUTE: return (seuil * 60000);
-        case HEURE:  return (seuil * 3600000);
-        default:     return seuil;
+        case SECONDE: return seuil;
+        case MINUTE:  return (seuil * 60UL);
+        case HEURE:   return (seuil * 3600UL);
+        default:      return seuil;
     }
 }
 
@@ -159,4 +214,39 @@ unsigned long Tempo::ConversionUnite(BaseTemps unite, unsigned long seuil) const
  */
 unsigned long Tempo::Now() const {
     return (tempo.unite == MICRO) ? micros() : millis();
+}
+
+/**
+ * @brief Indique si la tempo est décomptée en secondes (unités SECONDE, MINUTE, HEURE).
+ */
+bool Tempo::IsLong() const {
+    return tempo.unite == SECONDE || tempo.unite == MINUTE || tempo.unite == HEURE;
+}
+
+/**
+ * @brief Tempo longue : transfère les secondes entières écoulées depuis `depart` vers `elapsedSec`,
+ *        en conservant les millisecondes entamées (aucune dérive).
+ */
+void Tempo::Accumulate() {
+    unsigned long secondes = (this->Now() - tempo.depart) / 1000UL;
+    tempo.elapsedSec += secondes;
+    tempo.depart += secondes * 1000UL;
+}
+
+/**
+ * @brief Tempo longue : temps restant en millisecondes, saturé à la valeur max d'un unsigned long.
+ */
+unsigned long Tempo::RemainingMillisLong() const {
+    unsigned long entame;
+    switch (tempo.state) {
+        case State::EXPIRED: return 0;
+        case State::IDLE:    entame = 0; break;
+        case State::PAUSED:  entame = tempo.remainingAtPause; break;
+        default:             entame = this->Now() - tempo.depart; break;
+    }
+    if (tempo.state != State::IDLE && tempo.elapsedSec >= tempo.duration) return 0;
+
+    unsigned long resteSec = (tempo.state == State::IDLE) ? tempo.duration : (tempo.duration - tempo.elapsedSec);
+    uint64_t resteMs = (uint64_t)resteSec * 1000ULL - entame;
+    return (resteMs > 0xFFFFFFFFULL) ? 0xFFFFFFFFUL : (unsigned long)resteMs;
 }
